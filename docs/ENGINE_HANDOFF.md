@@ -16,3 +16,6 @@ From this repository: `node scripts/assemble.mjs /path/to/dist-lite VERSION COMM
 
 ## Initial limitations
 Worker gateway supports non-streaming OpenAI text completion and Responses only, not arbitrary URLs, image/audio or local models. Body and output limits need calibration against real TableArc workflows. Origin validation is not authentication or rate limiting; edge limits remain required before public gateway launch. No production runtime or Worker is deployed by adding these files alone.
+
+## Release lane clarification
+See [RELEASE_OPERATIONS.md](RELEASE_OPERATIONS.md). Keep the Git-connected staging shell separate from certified runtime promotion; the production Worker must never receive shell-only automatic deploys.
