@@ -1,0 +1,8 @@
+import test from 'node:test';import assert from 'node:assert/strict';import worker from './worker.mjs';
+const url='https://lite.example/api/openai/v1/responses';
+const req=(body,headers={})=>new Request(url,{method:'POST',headers:{Origin:'https://lite.example','Content-Type':'application/json',Authorization:'Bearer test-not-real-key',...headers},body:JSON.stringify(body)});
+const data={model:'test-model',input:[{role:'user',content:'test'}]};
+test('health and unknown path',async()=>{assert.equal((await worker.fetch(new Request('https://lite.example/api/health'),{})).status,200);assert.equal((await worker.fetch(new Request('https://lite.example/api/unknown'),{})).status,404);});
+test('reject cross-origin and missing key',async()=>{assert.equal((await worker.fetch(req(data,{Origin:'https://other.example'}),{})).status,403);assert.equal((await worker.fetch(req(data,{Authorization:''}),{})).status,401);});
+test('reject unsupported and oversized output',async()=>{assert.equal((await worker.fetch(req({...data,tools:[]}),{})).status,400);assert.equal((await worker.fetch(req({...data,max_output_tokens:100000}),{})).status,400);});
+test('fixed upstream, no-store and error redaction',async()=>{const original=globalThis.fetch;try{globalThis.fetch=async(target,options)=>{assert.equal(target,'https://api.openai.com/v1/responses');assert.equal(JSON.parse(options.body).store,false);return new Response('secret upstream detail',{status:401});};const response=await worker.fetch(req(data),{});assert.equal(response.status,401);assert.equal((await response.text()).includes('secret upstream'),false);}finally{globalThis.fetch=original;}});

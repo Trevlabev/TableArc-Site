@@ -1,0 +1,30 @@
+const routes = new Map([['/api/openai/v1/chat/completions','/v1/chat/completions'],['/api/openai/v1/responses','/v1/responses']]);
+const MAX_BYTES=2_000_000, MAX_OUTPUT=32768;
+const json=(status,data)=>new Response(JSON.stringify(data),{status,headers:{'Content-Type':'application/json','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'}});
+const error=(status,message)=>json(status,{error:{message}});
+async function readBounded(request){const reader=request.body?.getReader();if(!reader)throw Error('Missing body');let count=0;const chunks=[];try{for(;;){const {done,value}=await reader.read();if(done)break;count+=value.byteLength;if(count>MAX_BYTES){await reader.cancel();throw Error('Request too large');}chunks.push(value);}}finally{reader.releaseLock();}const all=new Uint8Array(count);let offset=0;for(const chunk of chunks){all.set(chunk,offset);offset+=chunk.byteLength;}return JSON.parse(new TextDecoder().decode(all));}
+export default {async fetch(request,env){
+ const url=new URL(request.url);
+ if(url.pathname==='/api/health')return request.method==='GET'?json(200,{status:'ready',protocol:1,provider:'openai'}):error(405,'Method not allowed');
+ if(!url.pathname.startsWith('/api/'))return env.ASSETS.fetch(request);
+ const target=routes.get(url.pathname);if(!target||url.search)return error(404,'Unknown API route');
+ if(request.method!=='POST')return error(405,'Method not allowed');
+ if(request.headers.get('Origin')!==url.origin)return error(403,'Same-origin requests only');
+ if(!/^application\/json(?:;|$)/i.test(request.headers.get('Content-Type')||''))return error(415,'JSON required');
+ const auth=request.headers.get('Authorization')||'';if(!/^Bearer [^\s]{10,512}$/.test(auth))return error(401,'Enter a valid provider API key');
+ if(Number(request.headers.get('Content-Length'))>MAX_BYTES)return error(413,'Request too large');
+ let body;try{body=await readBounded(request);}catch(e){return error(e.message==='Request too large'?413:400,'Invalid or oversized JSON request');}
+ if(!body||typeof body!=='object'||Array.isArray(body)||typeof body.model!=='string'||!body.model.trim()||body.stream===true)return error(400,'Model and non-streaming request required');
+ if(body.tools||body.tool_choice||body.previous_response_id||body.conversation||body.background||body.modalities||body.audio||body.file_ids)return error(400,'Unsupported provider capability');
+ const allowed=target.endsWith('/responses')?['model','input','max_output_tokens','text','reasoning','store','stream','temperature','top_p']:['model','messages','max_completion_tokens','max_tokens','temperature','response_format','stream','top_p','frequency_penalty','presence_penalty','stop','seed'];
+ if(Object.keys(body).some(k=>!allowed.includes(k)))return error(400,'Unsupported request field');
+ const input=target.endsWith('/responses')?body.input:body.messages;
+ if(!Array.isArray(input)||!input.length||input.some(m=>!m||!['user','assistant','system','developer'].includes(m.role)||typeof m.content!=='string'))return error(400,'Text messages required');
+ for(const key of ['max_tokens','max_completion_tokens','max_output_tokens'])if(key in body&&(!Number.isInteger(body[key])||body[key]<1||body[key]>MAX_OUTPUT))return error(400,'Output limit out of range');
+ if(target.endsWith('/responses')){body.store=false;body.max_output_tokens??=MAX_OUTPUT;}else if(!('max_tokens'in body))body.max_completion_tokens??=MAX_OUTPUT;
+ body.stream=false;
+ try{const upstream=await fetch('https://api.openai.com'+target,{method:'POST',headers:{Authorization:auth,'Content-Type':'application/json'},body:JSON.stringify(body),redirect:'error',signal:AbortSignal.any([request.signal,AbortSignal.timeout(120000)])});
+ if(!upstream.ok){const messages={400:'Provider rejected the request or model configuration',401:'Provider rejected the API key',403:'Provider denied model or project access',404:'Provider model or endpoint not found',429:'Provider quota or rate limit reached'};return error(upstream.status,messages[upstream.status]||'Provider request failed');}
+ return new Response(upstream.body,{status:upstream.status,headers:{'Content-Type':'application/json','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'}});
+ }catch{return error(502,'Provider connection failed or timed out');}
+}};
