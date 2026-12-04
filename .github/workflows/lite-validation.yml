@@ -1,0 +1,24 @@
+name: Lite infrastructure validation
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: node --check launch.js
+      - run: node --test infra/worker.test.mjs
+      - run: node scripts/assemble.mjs
+      - run: node -e "const fs=require('node:fs');const m=JSON.parse(fs.readFileSync('dist/runtime/release.json'));if(m.status!=='pending'||!fs.existsSync('dist/index.html'))process.exit(1)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lite-launchpad
+          path: dist/
