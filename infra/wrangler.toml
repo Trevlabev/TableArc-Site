@@ -16,3 +16,18 @@ namespace_id = "1840391"
 [ratelimits.simple]
 limit = 40
 period = 60
+
+# Optional owner access: separate throttles, fail closed without secrets.
+[[ratelimits]]
+name = "OWNER_LOGIN_LIMIT"
+namespace_id = "1840394"
+[ratelimits.simple]
+limit = 5
+period = 60
+
+[[ratelimits]]
+name = "OWNER_INFERENCE_LIMIT"
+namespace_id = "1840395"
+[ratelimits.simple]
+limit = 12
+period = 60
