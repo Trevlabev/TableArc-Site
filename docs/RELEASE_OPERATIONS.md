@@ -39,3 +39,6 @@ The gateway has a bounded 180-second upstream deadline aligned with the engine's
 
 ### Read-only provider diagnostic
 POST `/api/provider/diagnostics` accepts only `{model}` and shares the existing same-origin, owner-session/BYOK and throttling controls. It performs a fixed OpenAI model metadata lookup with a 15-second deadline, not inference; success proves model visibility, not generation quota or response completion. Results contain only controlled status, stage, elapsed time, model and credential mode. No upstream response body is returned. Keep production promotion and real-inference certification separate.
+
+### Sanitized provider telemetry
+Candidate and production enable Workers Logs with automatic invocation logs disabled. Explicit provider logs contain only generated correlation ID, operation class, HTTP status and elapsed time until the response is handed off. The correlation ID is also returned as X-TableArc-Request-Id. Neither request contents, authentication headers, model IDs, upstream error bodies nor IP addresses are explicitly logged. Cloudflare can still collect its normal service metadata; verify account retention, ingestion cost and access controls. The elapsed value is not an end-to-end response-body completion metric.

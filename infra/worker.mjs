@@ -15,7 +15,7 @@ async function throttle(request,env){
  return null;
 }
 async function readBounded(request){const reader=request.body?.getReader();if(!reader)throw Error('Missing body');let count=0;const chunks=[];try{for(;;){const {done,value}=await reader.read();if(done)break;count+=value.byteLength;if(count>MAX_BYTES){await reader.cancel();throw Error('Request too large');}chunks.push(value);}}finally{reader.releaseLock();}const all=new Uint8Array(count);let offset=0;for(const chunk of chunks){all.set(chunk,offset);offset+=chunk.byteLength;}return JSON.parse(new TextDecoder().decode(all));}
-export default {async fetch(request,env){
+async function handleRequest(request,env){
  const url=new URL(request.url);
  if(url.pathname==='/api/health')return request.method==='GET'?json(ready(env)?200:503,{status:ready(env)?'ready':'unavailable',protocol:1,provider:'openai'}):error(405,'Method not allowed');
  if(url.pathname.startsWith('/api/owner/'))return handleOwnerSession(request,env);
@@ -65,4 +65,19 @@ export default {async fetch(request,env){
  if(!upstream.ok){const messages={400:'Provider rejected the request or model configuration',401:'Provider rejected the API key',403:'Provider denied model or project access',404:'Provider model or endpoint not found',429:'Provider quota or rate limit reached'};return error(upstream.status,messages[upstream.status]||'Provider request failed',({400:'upstream_invalid_request',401:owner?'owner_upstream_key_rejected':'personal_upstream_key_rejected',403:'upstream_access_denied',404:'upstream_model_not_found',429:'upstream_rate_limit'})[upstream.status]||'upstream_request_failed');}
  return new Response(upstream.body,{status:upstream.status,headers:{'Content-Type':'application/json','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'}});
  }catch{if(deadline.aborted)return error(504,'Provider exceeded the 180-second gateway deadline','upstream_timeout');if(request.signal.aborted)return error(499,'Client cancelled the request','client_cancelled');return error(502,'Provider connection failed','upstream_connection_failed');}
+}
+
+export default {async fetch(request,env){
+ const path=new URL(request.url).pathname;
+ const operation=path==='/api/provider/diagnostics'?'model_access':routes.has(path)?'inference':null;
+ if(!operation)return handleRequest(request,env);
+ const requestId=crypto.randomUUID(), start=Date.now();
+ let response;
+ try{response=await handleRequest(request,env);}
+ catch{response=error(502,'Provider gateway failed','gateway_internal_failure');}
+ // Do not log user content, credentials, headers, IP, URL or model IDs.
+ console.log(JSON.stringify({event:'tablearc_provider',requestId,operation,status:response.status,elapsedMs:Date.now()-start}));
+ const headers=new Headers(response.headers);
+ headers.set('X-TableArc-Request-Id',requestId);
+ return new Response(response.body,{status:response.status,headers});
 }};

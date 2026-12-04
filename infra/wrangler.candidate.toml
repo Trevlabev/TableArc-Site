@@ -7,7 +7,11 @@ directory = "../dist"
 binding = "ASSETS"
 run_worker_first = ["/api/*"]
 [observability]
-enabled = false
+enabled = true
+[observability.logs]
+enabled = true
+invocation_logs = false
+head_sampling_rate = 1
 
 # Per-ingress-IP throttle; approximate per Cloudflare location, not a spending cap.
 [[ratelimits]]
