@@ -20,7 +20,8 @@ export default {async fetch(request,env){
  if(url.pathname==='/api/health')return request.method==='GET'?json(ready(env)?200:503,{status:ready(env)?'ready':'unavailable',protocol:1,provider:'openai'}):error(405,'Method not allowed');
  if(url.pathname.startsWith('/api/owner/'))return handleOwnerSession(request,env);
  if(!url.pathname.startsWith('/api/'))return env.ASSETS.fetch(request);
- const target=routes.get(url.pathname);if(!target||url.search)return error(404,'Unknown API route');
+ const diagnostic=url.pathname==='/api/provider/diagnostics';
+ const target=routes.get(url.pathname);if((!target&&!diagnostic)||url.search)return error(404,'Unknown API route');
  if(request.method!=='POST')return error(405,'Method not allowed');
  if(request.headers.get('Origin')!==url.origin)return error(403,'Same-origin requests only');
  if(request.headers.get('Sec-Fetch-Site')==='cross-site')return error(403,'Same-origin requests only');
@@ -35,6 +36,18 @@ export default {async fetch(request,env){
  }else if(!/^Bearer [^\s]{10,512}$/.test(auth))return error(401,'Enter a valid provider API key','personal_key_missing_or_malformed');
  if(Number(request.headers.get('Content-Length'))>MAX_BYTES)return error(413,'Request too large');
  let body;try{body=await readBounded(request);}catch(e){return error(e.message==='Request too large'?413:400,'Invalid or oversized JSON request');}
+ if(diagnostic){
+  if(!body||Object.keys(body).length!==1||typeof body.model!=='string'||! /^[a-zA-Z0-9._:-]{1,160}$/.test(body.model))return error(400,'A concrete model ID is required','diagnostic_invalid_model');
+  if(owner&&!OWNER_MODELS.has(body.model))return error(400,'Owner model or request limit exceeded','owner_request_limit');
+  const start=Date.now(), deadline=AbortSignal.timeout(15000);
+  const result=(status,stage,code)=>json(status,{ok:status===200,stage,code,httpStatus:status,elapsedMs:Date.now()-start,credentialMode:owner?'owner':'personal',model:body.model});
+  try{
+   const upstream=await fetch('https://api.openai.com/v1/models/'+encodeURIComponent(body.model),{headers:{Authorization:auth},redirect:'error',signal:AbortSignal.any([request.signal,deadline])});
+   await upstream.body?.cancel();
+   const code=({401:'key_rejected',403:'access_denied',404:'model_not_found',429:'rate_limit'})[upstream.status]||'upstream_error';
+   return upstream.ok?result(200,'model_access','model_visible'):result(upstream.status,'model_access',code);
+  }catch{return deadline.aborted?result(504,'upstream_transport','diagnostic_timeout'):request.signal.aborted?result(499,'upstream_transport','client_cancelled'):result(502,'upstream_transport','connection_failed');}
+ }
  if(!body||typeof body!=='object'||Array.isArray(body)||typeof body.model!=='string'||!body.model.trim()||body.model.length>160||body.stream===true)return error(400,'Model and non-streaming request required');
  if(body.tools||body.tool_choice||body.previous_response_id||body.conversation||body.background||body.modalities||body.audio||body.file_ids)return error(400,'Unsupported provider capability');
  const allowed=target.endsWith('/responses')?['model','input','max_output_tokens','text','reasoning','store','stream','temperature','top_p']:['model','messages','max_completion_tokens','max_tokens','temperature','response_format','stream','top_p','frequency_penalty','presence_penalty','stop','seed'];
