@@ -1,4 +1,5 @@
 import {handleOwnerSession,ownerAuthenticated,ownerRate} from './owner-session.mjs';
+export {OwnerSessionStore} from './owner-session-store.mjs';
 const OWNER_MODELS=new Set(['gpt-5.2','gpt-5.1','gpt-5','gpt-4.1','gpt-4.1-mini','gpt-4o','gpt-4o-mini']);
 const routes = new Map([['/api/openai/v1/chat/completions','/v1/chat/completions'],['/api/openai/v1/responses','/v1/responses']]);
 const MAX_BYTES=2_000_000, MAX_OUTPUT=32768;

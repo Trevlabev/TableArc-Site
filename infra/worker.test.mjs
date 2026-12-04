@@ -1,4 +1,4 @@
-import test from 'node:test';import assert from 'node:assert/strict';import worker from './worker.mjs';
+import test from 'node:test';import assert from 'node:assert/strict';import worker,{OwnerSessionStore} from './worker.mjs';
 const base='https://lite.example';
 const env={API_RATE_LIMIT:{limit:async()=>({success:true})}};
 const req=(body,headers={},path='/api/openai/v1/responses')=>new Request(base+path,{method:'POST',headers:{Origin:base,'Content-Type':'application/json',Authorization:'Bearer test-not-real-key','CF-Connecting-IP':'192.0.2.1',...headers},body:JSON.stringify(body)});
@@ -9,8 +9,12 @@ test('rate limits fail closed without upstream requests',async()=>{assert.equal(
 test('reject unsupported and oversized output',async()=>{for(const body of [{...data,tools:[]},{...data,max_output_tokens:100000},{...data,input:[{role:'user',content:'test',extra:'bad'}]},{...data,stream:true}])assert.equal((await worker.fetch(req(body),env)).status,400);});
 test('fixed upstream, no-store, two API shapes and error redaction',async()=>{const original=globalThis.fetch;try{let seen=0;globalThis.fetch=async(target,options)=>{seen++;const b=JSON.parse(options.body);assert.equal(options.redirect,'error');assert.equal(b.stream,false);if(seen===1){assert.equal(target,'https://api.openai.com/v1/responses');assert.equal(b.store,false);return new Response('secret upstream detail',{status:401});}assert.equal(target,'https://api.openai.com/v1/chat/completions');assert.equal(b.max_completion_tokens,100);return Response.json({choices:[{message:{content:'test'}}]});};const response=await worker.fetch(req(data),env);assert.equal(response.status,401);assert.equal((await response.text()).includes('secret upstream'),false);const chat=await worker.fetch(req({model:'test-model',messages:[{role:'user',content:'test'}],max_completion_tokens:100},{},'/api/openai/v1/chat/completions'),env);assert.equal(chat.status,200);assert.equal(chat.headers.get('Cache-Control'),'no-store');assert.equal(seen,2);}finally{globalThis.fetch=original;}});
 test('optional owner login, cookie, explicit hosted inference and logout',async()=>{
- const password=crypto.randomUUID(), upstreamKey=crypto.randomUUID();
- const hosted={...env,TABLEARC_OWNER_PASSWORD:password,TABLEARC_OWNER_SESSION_SECRET:crypto.randomUUID(),TABLEARC_OWNER_OPENAI_KEY:upstreamKey,OWNER_LOGIN_LIMIT:{limit:async()=>({success:true})},OWNER_INFERENCE_LIMIT:{limit:async()=>({success:true})}};
+ const password=crypto.randomUUID().slice(0,8), upstreamKey=crypto.randomUUID();
+ const persisted=new Map();
+ const txn={get:async key=>structuredClone(persisted.get(key)),put:async(key,value)=>persisted.set(key,structuredClone(value))};
+ const storage={transaction:async callback=>callback(txn)};
+ const binding={idFromName:name=>name,get:()=>({fetch:(url,options)=>new OwnerSessionStore({storage}).fetch(new Request(url,options))})};
+ const hosted={...env,TABLEARC_OWNER_PASSWORD:password,TABLEARC_OWNER_OPENAI_KEY:upstreamKey,OWNER_SESSIONS:binding,OWNER_LOGIN_LIMIT:{limit:async()=>({success:true})},OWNER_INFERENCE_LIMIT:{limit:async()=>({success:true})}};
  const status=async(cookie='')=>(await worker.fetch(new Request(base+'/api/owner/session',{headers:{Cookie:cookie}}),hosted)).json();
  assert.deepEqual(await status(),{enabled:true,authenticated:false});
  const login=(value,headers={})=>req({password:value},{Authorization:'',...headers},'/api/owner/login');
@@ -19,7 +23,7 @@ test('optional owner login, cookie, explicit hosted inference and logout',async(
  assert.equal((await worker.fetch(login(password,{Origin:'https://other.example'}),hosted)).status,403);
  assert.equal((await worker.fetch(login(password),{...hosted,OWNER_LOGIN_LIMIT:{limit:async()=>({success:false})}})).status,429);
  const response=await worker.fetch(login(password),hosted);assert.equal(response.status,200);
- const header=response.headers.get('Set-Cookie');assert.match(header,/HttpOnly/);assert.match(header,/Secure/);assert.match(header,/SameSite=Strict/);assert.match(header,/Max-Age=604800/);
+ const header=response.headers.get('Set-Cookie');assert.match(header,/HttpOnly/);assert.match(header,/Secure/);assert.match(header,/SameSite=Strict/);assert.match(header,/Max-Age=2592000/);
  const cookie=header.split(';')[0];assert.equal((await status(cookie)).authenticated,true);
  assert.equal((await status(cookie.slice(0,-1)+(cookie.endsWith('0')?'1':'0'))).authenticated,false);
  const ownerHeaders={Authorization:'',Cookie:cookie,'X-TableArc-Auth':'owner-session'};
@@ -31,7 +35,21 @@ test('optional owner login, cookie, explicit hosted inference and logout',async(
  try{let calls=0;globalThis.fetch=async(target,options)=>{calls++;assert.equal(options.headers.Authorization,'Bearer '+upstreamKey);assert.ok(!options.headers.Cookie);assert.equal(JSON.parse(options.body).max_output_tokens,16384);return Response.json({output_text:'OK'});};
  const inference=await worker.fetch(req({...data,model:'gpt-4.1-mini'},ownerHeaders),hosted);assert.equal(inference.status,200);assert.ok(!(await inference.text()).includes(upstreamKey));assert.equal(calls,1);
  }finally{globalThis.fetch=original;}
+ assert.ok(!JSON.stringify([...persisted]).includes(cookie.split('=')[1]),"raw cookie must not be stored");
+ assert.equal((await worker.fetch(req({},ownerHeaders,'/api/owner/logout'),{...hosted,OWNER_SESSIONS:{...binding,get:()=>{throw Error("offline")}}})).status,503);
  const logout=await worker.fetch(req({},ownerHeaders,'/api/owner/logout'),hosted);assert.match(logout.headers.get('Set-Cookie'),/Max-Age=0/);
- assert.equal((await status()).authenticated,false);
- assert.equal((await (await worker.fetch(new Request(base+'/api/owner/session',{headers:{Cookie:cookie}}),{...hosted,TABLEARC_OWNER_PASSWORD:crypto.randomUUID()})).json()).authenticated,false);
+ assert.equal((await status(cookie)).authenticated,false,"copied cookie revoked immediately");
+ assert.equal((await worker.fetch(req({...data,model:'gpt-4.1-mini'},ownerHeaders),hosted)).status,401);
+ const second=(await worker.fetch(login(password),hosted)).headers.get('Set-Cookie').split(';')[0];
+ assert.equal((await status(second)).authenticated,true);
+ const state=persisted.get("owner-state");
+ state.sessions.forEach(s=>{s.expiresAt=Date.now()-1;});
+ assert.equal((await status(second)).authenticated,false,"expired session rejected");
+ const third=(await worker.fetch(login(password),hosted)).headers.get('Set-Cookie').split(';')[0];
+ assert.equal((await (await worker.fetch(new Request(base+'/api/owner/session',{headers:{Cookie:third}}),{...hosted,TABLEARC_OWNER_PASSWORD:crypto.randomUUID()})).json()).authenticated,false);
+ assert.equal((await status(third)).authenticated,false,"rotated sessions cannot revive after old configuration returns");
+ assert.equal((await worker.fetch(login(password),{...hosted,OWNER_SESSIONS:undefined})).status,503);
+ assert.equal((await worker.fetch(login(password),{...hosted,TABLEARC_OWNER_PASSWORD:"short"})).status,503);
+ for(let i=0;i<25;i++){const result=await worker.fetch(login("incorrect"),hosted);if(result.status===429)return;assert.equal(result.status,401);}
+ assert.fail("global attempt limit did not engage");
 });

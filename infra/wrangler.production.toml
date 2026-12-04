@@ -31,3 +31,12 @@ namespace_id = "1840399"
 [ratelimits.simple]
 limit = 12
 period = 60
+
+# Wrangler provisions a separate SQLite-backed namespace for each Worker.
+[[durable_objects.bindings]]
+name = "OWNER_SESSIONS"
+class_name = "OwnerSessionStore"
+
+[[migrations]]
+tag = "owner-sessions-v1"
+new_sqlite_classes = ["OwnerSessionStore"]
