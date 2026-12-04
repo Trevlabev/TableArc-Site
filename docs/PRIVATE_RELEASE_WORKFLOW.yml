@@ -1,0 +1,118 @@
+# Install in the PRIVATE TableArc repository as .github/workflows/lite-release.yml.
+# Never install in TableArc-Site; never upload engine assets to the public Git repo.
+name: Lite release preparation and promotion
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Successful master CI run ID
+        required: true
+        type: string
+      engine_sha:
+        description: Full SHA from the exact CI run
+        required: true
+        type: string
+      site_sha:
+        description: Reviewed TableArc-Site full SHA (must contain verifier)
+        required: true
+        type: string
+      target:
+        description: Prepare only or publish a reviewed candidate/production release
+        type: choice
+        options: [prepare, candidate, production]
+        default: prepare
+      release_reviewed:
+        description: For publication, confirm asset licenses, source exposure and live provider release gates as applicable
+        type: boolean
+        default: false
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: lite-release
+  cancel-in-progress: false
+jobs:
+  prepare:
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.engine_sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Verify exact CI run and artifact inventory
+        id: candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+          ENGINE_SHA: ${{ inputs.engine_sha }}
+          SITE_SHA: ${{ inputs.site_sha }}
+        run: |
+          [[ "$RUN_ID" =~ ^[0-9]+$ && "$ENGINE_SHA" =~ ^[a-f0-9]{40}$ && "$SITE_SHA" =~ ^[a-f0-9]{40}$ ]]
+          node scripts/prepareLiteCandidate.mjs "$RUN_ID" "$ENGINE_SHA" > "$RUNNER_TEMP/prepare.log"
+          dir=$(find "$RUNNER_TEMP" /tmp -maxdepth 2 -name candidate-verification.json -type f -print -quit)
+          test -n "$dir"
+          candidate_dir=$(dirname "$dir")
+          echo "directory=$candidate_dir" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: Trevlabev/TableArc-Site
+          ref: ${{ inputs.site_sha }}
+          path: site
+          persist-credentials: false
+      - name: Verify and assemble exact release
+        env:
+          CANDIDATE_DIR: ${{ steps.candidate.outputs.directory }}
+          ENGINE_SHA: ${{ inputs.engine_sha }}
+          TABLEARC_SITE_SHA: ${{ inputs.site_sha }}
+        run: |
+          cd site
+          node --test infra/worker.test.mjs scripts/verify-candidate.test.mjs
+          node scripts/verify-candidate.mjs "$CANDIDATE_DIR" "$ENGINE_SHA" > "$RUNNER_TEMP/lite-verified.json"
+          version=$(node -p "JSON.parse(require('fs').readFileSync(process.env.RUNNER_TEMP+'/lite-verified.json')).version")
+          node scripts/assemble.mjs "$CANDIDATE_DIR/dist-lite" "$version" "$ENGINE_SHA"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lite-assembled-${{ inputs.engine_sha }}
+          path: |
+            site/dist/
+            site/infra/
+            site/scripts/smoke-deployment.mjs
+          retention-days: 7
+          if-no-files-found: error
+  publish:
+    needs: prepare
+    if: inputs.target != 'prepare' && inputs.release_reviewed
+    runs-on: ubuntu-latest
+    environment: lite-${{ inputs.target }}
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@v4
+        with:
+          name: lite-assembled-${{ inputs.engine_sha }}
+          path: release
+      - name: Deploy reviewed artifact
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          TARGET: ${{ inputs.target }}
+        run: |
+          test -n "$CLOUDFLARE_API_TOKEN" && test -n "$CLOUDFLARE_ACCOUNT_ID"
+          cd release
+          npx --yes wrangler@4.36.0 deploy --config "infra/wrangler.$TARGET.toml" --keep-vars
+      # Candidate must be protected with Cloudflare Access before publication;
+      # configure the candidate environment approval and service-token smoke
+      # separately. Do not use a public candidate URL for unapproved assets.
+      - name: Verify public production release
+        if: inputs.target == 'production'
+        env:
+          ENGINE_SHA: ${{ inputs.engine_sha }}
+          RELEASE_ORIGIN: ${{ vars.LITE_PRODUCTION_ORIGIN }}
+        run: |
+          test -n "$RELEASE_ORIGIN"
+          node release/scripts/smoke-deployment.mjs "$RELEASE_ORIGIN" ready "$ENGINE_SHA"
