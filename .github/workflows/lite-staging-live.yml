@@ -1,0 +1,29 @@
+name: Lite staging live verification
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: lite-staging-live
+  cancel-in-progress: true
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Verify current Cloudflare deployment (no inference)
+        env:
+          STAGING_URL: https://tablearc-lite-staging.grenkappa459.workers.dev/
+        run: |
+          for attempt in $(seq 1 8); do
+            if node scripts/smoke-deployment.mjs "$STAGING_URL" pending "$GITHUB_SHA"; then exit 0; fi
+            if [ "$attempt" -lt 8 ]; then sleep 30; fi
+          done
+          echo 'Staging did not serve the expected commit and healthy gateway.'
+          exit 1

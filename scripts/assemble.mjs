@@ -9,5 +9,7 @@ await rm(out,{recursive:true,force:true});await mkdir(join(out,'runtime'),{recur
 for(const file of ['index.html','style.css','launch.js','assets','_headers'])await cp(join(root,file),join(out,file),{recursive:true});
 if(runtime)await cp(resolve(runtime),join(out,'runtime'),{recursive:true});
 const marker=runtime?{status:'ready',version,commit,entry:'./runtime/index.html',gatewayProtocol:1}:JSON.parse(await readFile(join(root,'runtime/release.json'),'utf8'));
+const siteCommit=process.env.WORKERS_CI_COMMIT_SHA||process.env.TABLEARC_SITE_SHA||process.env.GITHUB_SHA||'';
+if(siteCommit){if(!/^[a-f0-9]{40}$/.test(siteCommit))throw Error('Invalid site commit SHA');marker.siteCommit=siteCommit;}
 await writeFile(join(out,'runtime/release.json'),JSON.stringify(marker,null,2)+'\n');
 console.log('Assembled '+marker.status+' release at '+out);
