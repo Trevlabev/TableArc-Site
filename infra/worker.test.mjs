@@ -62,3 +62,18 @@ test('diagnostic uses fixed read-only model lookup and redacts upstream body',as
 
 
 test('provider correlation logs are limited to safe operation metadata',async()=>{const log=console.log,fetch=globalThis.fetch,events=[];try{console.log=x=>events.push(JSON.parse(x));globalThis.fetch=async()=>new Response('upstream secret content',{status:401});const response=await worker.fetch(req({model:'gpt-4.1-mini',input:[{role:'user',content:'PRIVATE_PROMPT'}]},{},'/api/openai/v1/responses'),env);assert.equal(response.status,401);assert.equal(events.length,1);assert.equal(events[0].requestId,response.headers.get('X-TableArc-Request-Id'));assert.deepEqual(Object.keys(events[0]).sort(),['elapsedMs','event','operation','requestId','status']);assert.equal(events[0].operation,'inference');assert.ok(!JSON.stringify(events).includes('PRIVATE_PROMPT'));}finally{console.log=log;globalThis.fetch=fetch;}});
+
+// Node supplies Request.signal by default; older Worker configurations need not.
+test('missing incoming signal and missing AbortSignal.any do not block upstream inference',async()=>{
+ const originalFetch=globalThis.fetch,originalAny=AbortSignal.any;
+ try{
+  let calls=0;
+  globalThis.fetch=async(url,options)=>{calls++;assert.ok(options.signal);assert.equal(options.signal.aborted,false);return Response.json({output_text:'OK'});};
+  const withoutSignal=req(data);
+  Object.defineProperty(withoutSignal,'signal',{value:undefined});
+  assert.equal((await worker.fetch(withoutSignal,env)).status,200);
+  AbortSignal.any=undefined;
+  assert.equal((await worker.fetch(req(data),env)).status,200);
+  assert.equal(calls,2);
+ }finally{globalThis.fetch=originalFetch;AbortSignal.any=originalAny;}
+});

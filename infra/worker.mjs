@@ -5,6 +5,20 @@ const routes = new Map([['/api/openai/v1/chat/completions','/v1/chat/completions
 const MAX_BYTES=2_000_000, MAX_OUTPUT=32768, UPSTREAM_TIMEOUT_MS=180000;
 const json=(status,data)=>new Response(JSON.stringify(data),{status,headers:{'Content-Type':'application/json','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'}});
 const error=(status,message,code)=>json(status,{error:{message,...(code?{code}:{})}});
+// Incoming Request.signal is compatibility-gated in Workers. Keep the
+// deadline even on runtimes without a usable incoming cancellation signal.
+function upstreamSignal(request,deadline){
+ const incoming=request.signal;
+ if(!incoming||typeof incoming.addEventListener!=='function')return deadline;
+ if(typeof AbortSignal.any==='function')return AbortSignal.any([incoming,deadline]);
+ const controller=new AbortController();
+ const cancel=()=>controller.abort();
+ for(const signal of [incoming,deadline]){
+  if(signal.aborted){cancel();break;}
+  signal.addEventListener('abort',cancel,{once:true});
+ }
+ return controller.signal;
+}
 const ready=env=>typeof env?.API_RATE_LIMIT?.limit==='function';
 async function throttle(request,env){
  if(!ready(env))return error(503,'Provider gateway is not configured');
@@ -32,7 +46,9 @@ async function handleRequest(request,env){
  if(owner){
   if(auth||!await ownerAuthenticated(request,env))return error(401,'Owner session expired or invalid','owner_session_invalid');
   const limit=await ownerRate(env,'OWNER_INFERENCE_LIMIT','owner-inference');if(limit)return limit;
-  auth='Bearer '+env.TABLEARC_OWNER_OPENAI_KEY;
+  const key=String(env.TABLEARC_OWNER_OPENAI_KEY||'').trim();
+  if(!/^[\x21-\x7e]{10,512}$/.test(key))return error(503,'Owner API key configuration is malformed','owner_key_malformed');
+  auth='Bearer '+key;
  }else if(!/^Bearer [^\s]{10,512}$/.test(auth))return error(401,'Enter a valid provider API key','personal_key_missing_or_malformed');
  if(Number(request.headers.get('Content-Length'))>MAX_BYTES)return error(413,'Request too large');
  let body;try{body=await readBounded(request);}catch(e){return error(e.message==='Request too large'?413:400,'Invalid or oversized JSON request');}
@@ -42,11 +58,11 @@ async function handleRequest(request,env){
   const start=Date.now(), deadline=AbortSignal.timeout(15000);
   const result=(status,stage,code)=>json(status,{ok:status===200,stage,code,httpStatus:status,elapsedMs:Date.now()-start,credentialMode:owner?'owner':'personal',model:body.model});
   try{
-   const upstream=await fetch('https://api.openai.com/v1/models/'+encodeURIComponent(body.model),{headers:{Authorization:auth},redirect:'error',signal:AbortSignal.any([request.signal,deadline])});
+   const upstream=await fetch('https://api.openai.com/v1/models/'+encodeURIComponent(body.model),{headers:{Authorization:auth},redirect:'error',signal:upstreamSignal(request,deadline)});
    await upstream.body?.cancel();
    const code=({401:'key_rejected',403:'access_denied',404:'model_not_found',429:'rate_limit'})[upstream.status]||'upstream_error';
    return upstream.ok?result(200,'model_access','model_visible'):result(upstream.status,'model_access',code);
-  }catch{return deadline.aborted?result(504,'upstream_transport','diagnostic_timeout'):request.signal.aborted?result(499,'upstream_transport','client_cancelled'):result(502,'upstream_transport','connection_failed');}
+  }catch{return deadline.aborted?result(504,'upstream_transport','diagnostic_timeout'):request.signal?.aborted?result(499,'upstream_transport','client_cancelled'):result(502,'upstream_transport','connection_failed');}
  }
  if(!body||typeof body!=='object'||Array.isArray(body)||typeof body.model!=='string'||!body.model.trim()||body.model.length>160||body.stream===true)return error(400,'Model and non-streaming request required');
  if(body.tools||body.tool_choice||body.previous_response_id||body.conversation||body.background||body.modalities||body.audio||body.file_ids)return error(400,'Unsupported provider capability');
@@ -61,10 +77,12 @@ async function handleRequest(request,env){
  if(target.endsWith('/responses')){body.store=false;body.max_output_tokens??=maxOutput;}else if(!('max_tokens'in body))body.max_completion_tokens??=maxOutput;
  body.stream=false;
  const deadline=AbortSignal.timeout(UPSTREAM_TIMEOUT_MS);
- try{const upstream=await fetch('https://api.openai.com'+target,{method:'POST',headers:{Authorization:auth,'Content-Type':'application/json'},body:JSON.stringify(body),redirect:'error',signal:AbortSignal.any([request.signal,deadline])});
- if(!upstream.ok){const messages={400:'Provider rejected the request or model configuration',401:'Provider rejected the API key',403:'Provider denied model or project access',404:'Provider model or endpoint not found',429:'Provider quota or rate limit reached'};return error(upstream.status,messages[upstream.status]||'Provider request failed',({400:'upstream_invalid_request',401:owner?'owner_upstream_key_rejected':'personal_upstream_key_rejected',403:'upstream_access_denied',404:'upstream_model_not_found',429:'upstream_rate_limit'})[upstream.status]||'upstream_request_failed');}
+ let upstreamReceived=false;
+ try{const upstream=await fetch('https://api.openai.com'+target,{method:'POST',headers:{Authorization:auth,'Content-Type':'application/json'},body:JSON.stringify(body),redirect:'error',signal:upstreamSignal(request,deadline)});
+ upstreamReceived=true;
+ if(!upstream.ok){await upstream.body?.cancel().catch(()=>{});const messages={400:'Provider rejected the request or model configuration',401:'Provider rejected the API key',403:'Provider denied model or project access',404:'Provider model or endpoint not found',429:'Provider quota or rate limit reached'};return error(upstream.status,messages[upstream.status]||'Provider request failed',({400:'upstream_invalid_request',401:owner?'owner_upstream_key_rejected':'personal_upstream_key_rejected',403:'upstream_access_denied',404:'upstream_model_not_found',429:'upstream_rate_limit'})[upstream.status]||'upstream_request_failed');}
  return new Response(upstream.body,{status:upstream.status,headers:{'Content-Type':'application/json','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'}});
- }catch{if(deadline.aborted)return error(504,'Provider exceeded the 180-second gateway deadline','upstream_timeout');if(request.signal.aborted)return error(499,'Client cancelled the request','client_cancelled');return error(502,'Provider connection failed','upstream_connection_failed');}
+ }catch{if(deadline.aborted)return error(504,'Provider exceeded the 180-second gateway deadline','upstream_timeout');if(request.signal?.aborted)return error(499,'Client cancelled the request','client_cancelled');return upstreamReceived?error(502,'Provider response could not be processed','upstream_response_failed'):error(502,'Provider connection failed','upstream_connection_failed');}
 }
 
 export default {async fetch(request,env){
